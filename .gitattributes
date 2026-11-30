@@ -1,0 +1,2 @@
+# Patch context needs LF endings and may contain trailing spaces or space-tab prefixes.
+rtlamr2mqtt-addon/rtl_tcp_serial.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

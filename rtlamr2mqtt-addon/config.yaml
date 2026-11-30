@@ -39,7 +39,8 @@ schema:
     sleep_for: "int?"
     watchdog_timeout: "int(0,)?"
     verbosity: "list(debug|info|warning|critical|none)?"
-    device_id: "int?"
+    device_id: "int(0,)?"
+    device_serial: "str?"
     rtltcp_host: "str?"
     listen_mode: "bool?"
   mqtt:

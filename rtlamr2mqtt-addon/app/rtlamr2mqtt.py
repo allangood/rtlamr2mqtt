@@ -99,14 +99,19 @@ async def main():
     # USB setup (sync, before async work)
     if not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ:
         device_index = config['general']['device_id']
-        devices = usbutil.find_rtl_sdr_devices()
-        if device_index >= len(devices):
-            if len(devices) == 0:
-                logger.critical('No RTL-SDR devices found')
-            else:
-                logger.critical('Device index %d out of range (found %d devices)', device_index, len(devices))
-            sys.exit(1)
-        logger.info('Found %d RTL-SDR device(s), using index %d', len(devices), device_index)
+        device_serial = config['general'].get('device_serial', '')
+        if device_serial:
+            if usbutil.get_device_by_serial(device_serial) is None:
+                logger.critical('No unique RTL-SDR device with serial %r', device_serial)
+                sys.exit(1)
+            logger.info('Using RTL-SDR device with serial %r', device_serial)
+        else:
+            devices = usbutil.find_rtl_sdr_devices()
+            if device_index >= len(devices):
+                logger.critical('Device index %d out of range (found %d devices)',
+                                device_index, len(devices))
+                sys.exit(1)
+            logger.info('Found %d RTL-SDR device(s), using index %d', len(devices), device_index)
 
     # Build commands
     rtltcp_cmd = None
@@ -127,8 +132,11 @@ async def main():
     async def reset_usb():
         if not is_remote and 'RTLAMR2MQTT_USE_MOCK' not in os.environ:
             device_index = config['general']['device_id']
-            logger.info('Resetting USB device at index %d before retry', device_index)
-            await usbutil.reset_usb_device(device_index)
+            device_serial = config['general'].get('device_serial', '')
+            if device_serial:
+                await usbutil.reset_usb_device(device_index, device_serial=device_serial)
+            else:
+                await usbutil.reset_usb_device(device_index)
 
     # Create managed processes
     rtltcp_proc = ManagedProcess(

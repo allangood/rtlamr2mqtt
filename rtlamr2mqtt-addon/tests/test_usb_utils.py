@@ -1,11 +1,12 @@
 import os
 import pytest
 import usb.core
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import patch, MagicMock, AsyncMock, PropertyMock
 from helpers.usb_utils import (
     load_id_file,
     find_rtl_sdr_devices,
     get_device_by_index,
+    get_device_by_serial,
     tickle_rtl_tcp,
     reset_usb_device,
 )
@@ -75,6 +76,88 @@ class TestGetDeviceByIndex:
         mock_find.return_value = []
         device = get_device_by_index(0)
         assert device is None
+
+
+def receiver(serial):
+    return MagicMock(idVendor=0x0bda, idProduct=0x2838, serial_number=serial)
+
+
+class TestSerialSelection:
+    @pytest.mark.parametrize('reverse', [False, True])
+    @patch('helpers.usb_utils.usb.core.find')
+    def test_exact_match_in_either_enumeration_order(self, mock_find, reverse):
+        wanted, other = receiver('RTL912'), receiver('RTL345')
+        devices = [wanted, other]
+        mock_find.return_value = list(reversed(devices)) if reverse else devices
+        assert get_device_by_serial('RTL912') is wanted
+        wanted.reset.assert_not_called()
+        other.reset.assert_not_called()
+
+    @patch('helpers.usb_utils.usb.core.find')
+    def test_missing_or_partial_serial_never_uses_first_device(self, mock_find):
+        other = receiver('RTL345')
+        partial = receiver('RTL912-extra')
+        mock_find.return_value = [other, partial, receiver('prefix-RTL912')]
+        assert get_device_by_serial('RTL912') is None
+        other.reset.assert_not_called()
+
+    @patch('helpers.usb_utils.usb.core.find')
+    async def test_duplicate_serials_cannot_be_reset(self, mock_find):
+        first, duplicate = receiver('RTL912'), receiver('RTL912')
+        mock_find.return_value = [first, duplicate]
+        assert not await reset_usb_device(0, device_serial='RTL912', retries=1)
+        first.reset.assert_not_called()
+        duplicate.reset.assert_not_called()
+
+    @pytest.mark.parametrize('error', [usb.core.USBError('access denied'),
+                                     ValueError('no serial descriptor')])
+    @patch('helpers.usb_utils.usb.core.find')
+    async def test_unreadable_serial_does_not_fall_back(self, mock_find, error):
+        unreadable, other = receiver('RTL912'), receiver('RTL345')
+        type(unreadable).serial_number = PropertyMock(side_effect=error)
+        mock_find.return_value = [other, unreadable]
+        assert not await reset_usb_device(0, device_serial='RTL912', retries=1)
+        unreadable.reset.assert_not_called()
+        other.reset.assert_not_called()
+
+    @patch('helpers.usb_utils.usb.core.find')
+    async def test_unreadable_receiver_prevents_ambiguous_reset(self, mock_find):
+        wanted, unreadable = receiver('RTL912'), receiver('RTL345')
+        type(unreadable).serial_number = PropertyMock(side_effect=ValueError('no descriptor'))
+        mock_find.return_value = [wanted, unreadable]
+        assert not await reset_usb_device(0, device_serial='RTL912', retries=1)
+        wanted.reset.assert_not_called()
+        unreadable.reset.assert_not_called()
+
+    @patch('helpers.usb_utils.asyncio.sleep', new_callable=AsyncMock)
+    @patch('helpers.usb_utils.usb.core.find')
+    async def test_reset_rediscovers_serial_after_reenumeration(self, mock_find, mock_sleep):
+        original, reconnected, other = receiver('RTL912'), receiver('RTL912'), receiver('RTL345')
+        original.address, reconnected.address = 3, 9
+        # Initial discovery, target absent during recovery, then a new USB address
+        # and the opposite enumeration order on the next lookup.
+        mock_find.side_effect = [[original, other], [other], [other, reconnected]]
+        assert get_device_by_serial('RTL912') is original
+        assert await reset_usb_device(0, device_serial='RTL912')
+        mock_sleep.assert_awaited_once_with(0.5)
+        original.reset.assert_not_called()
+        reconnected.reset.assert_called_once()
+        other.reset.assert_not_called()
+
+    @patch('helpers.usb_utils.usb.core.find')
+    async def test_absent_receiver_never_resets_another(self, mock_find):
+        other = receiver('RTL345')
+        mock_find.return_value = [other]
+        assert not await reset_usb_device(0, device_serial='RTL912', retries=1)
+        other.reset.assert_not_called()
+
+    @patch('helpers.usb_utils.usb.core.find')
+    async def test_failed_reset_does_not_reset_another_receiver(self, mock_find):
+        wanted, other = receiver('RTL912'), receiver('RTL345')
+        wanted.reset.side_effect = usb.core.USBError('disconnected')
+        mock_find.return_value = [other, wanted]
+        assert not await reset_usb_device(0, device_serial='RTL912')
+        other.reset.assert_not_called()
 
 
 class TestResetUsbDevice:

@@ -8,6 +8,9 @@ general:
   # Index corresponds to the order devices are found by librtlsdr.
   # Default is 0 (first device).
   # device_id: 0
+  # Exact, unique serial; overrides device_id for startup and USB recovery.
+  # Recommended with multiple receivers. Quote numeric serials to keep leading zeros.
+  # device_serial: "RTL912"
   # RTL_TCP host and port to connect. Default, use the internal server
   # If you want to use a remote rtl_tcp server, set the host and port here
   # rtltcp_host: "remote_host:1234"

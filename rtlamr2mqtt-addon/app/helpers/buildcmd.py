@@ -116,6 +116,14 @@ def build_rtltcp_args(config):
             config['general']['rtltcp_host'],
         )
 
+    # A custom selector would make rtl_tcp and USB recovery disagree.
+    custom_args, device_removed = remove_option('-d', custom_args)
+    if device_removed:
+        logger.warning(
+            'Ignoring -d in custom_parameters.rtltcp: use general.device_serial '
+            'or general.device_id instead',
+        )
+
     args = []
 
     # Add -s 2048000 only if not overridden by custom parameters
@@ -128,8 +136,10 @@ def build_rtltcp_args(config):
     if port:
         args.extend(['-p', port])
 
-    # Device index
-    device_id = config['general']['device_id']
-    args.extend(['-d', str(device_id)])
+    # The bundled rtl_tcp supports :SERIAL for an exact serial match, without
+    # interpreting numeric serials as indexes or accepting partial matches.
+    device_serial = config['general'].get('device_serial', '')
+    selector = f':{device_serial}' if device_serial else str(config['general']['device_id'])
+    args.extend(['-d', selector])
 
     return args

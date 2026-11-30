@@ -57,7 +57,7 @@ The add-on has a couple of options available. To get the add-on running:
 ## Configuration
 
 > [[!WARNING]]
-> The "old" version and the new setting for `device_id` are incompatible! Please read the configuraion below.
+> `device_id` uses a numeric index in the current version. For stable selection with multiple receivers, use `device_serial` instead of the old USB bus:device address.
 
 Add-on configuration:
 
@@ -68,10 +68,11 @@ general:
   sleep_for: 0
   # Verbose output. It can be: debug, info, warning, error, none
   verbosity: debug
-  # if you have multiple RTL devices, set the device id to use with this instance.
-  # Get the ID running the lsusb command. If not specified, the first device will be used.
-  # Example:
-  # device_id: '001:010'
+  # Numeric device index (default 0). USB enumeration order can change.
+  # device_id: 0
+  # Exact, unique serial; overrides device_id for local startup and USB recovery.
+  # Quote numeric serials, for example "00000912", to preserve leading zeros.
+  # device_serial: "RTL912"
   # RTL_TCP host and port to connect. Default, use the internal server
   # If you want to use a remote rtl_tcp server, set the host and port here
   # rtltcp_host: "172.17.0.4:1234"
@@ -154,6 +155,13 @@ meters:
     # device_class on HA
     device_class: energy
 ```
+
+`device_serial` takes precedence over `device_id`. Startup and recovery require an exact,
+unique serial match and never fall back to another receiver. USB recovery looks up that
+serial again before resetting only the selected receiver. An empty or omitted serial
+keeps numeric index selection. `-d` in custom rtl_tcp parameters is ignored with a warning.
+When `rtltcp_host` points to an external server, local USB selection and resets are skipped.
+See [Multiple RTL-SDR Devices](../README.md#multiple-rtl-sdr-devices) for details.
 
 ## Support
 

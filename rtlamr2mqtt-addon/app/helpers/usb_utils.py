@@ -9,6 +9,7 @@ import logging
 from random import randrange
 from struct import pack
 import usb.core
+import usb.util
 
 from helpers.config import split_rtltcp_host
 
@@ -51,37 +52,64 @@ def get_device_by_index(index):
     Returns the pyusb device object, or None if index is out of range.
     """
     devices = find_rtl_sdr_devices()
-    if index < len(devices):
+    if 0 <= index < len(devices):
         return devices[index]
     return None
 
 
-async def reset_usb_device(device_index, retries=4, retry_delay=0.5):
+def get_device_by_serial(serial):
+    """Find one exact serial match; missing or duplicate serials fail closed."""
+    matches = []
+    unreadable = False
+    for device in find_rtl_sdr_devices():
+        try:
+            if device.serial_number == serial:
+                matches.append(device)
+        except (usb.core.USBError, ValueError) as err:
+            logger.warning('Could not read RTL-SDR serial: %s', err)
+            unreadable = True
+        finally:
+            # Reading descriptors opens a handle. Release it before rtl_tcp starts.
+            usb.util.dispose_resources(device)
+    if unreadable:
+        # An unreadable receiver might have the same serial. Do not guess.
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    logger.warning('Expected one RTL-SDR with serial %r, found %d', serial, len(matches))
+    return None
+
+
+async def reset_usb_device(device_index, retries=4, retry_delay=0.5, *, device_serial=''):
     """
-    Reset the USB device at the given index.
+    Reset only the exact serial match when configured, otherwise the given index.
     The device can momentarily drop out of USB enumeration right after the
     previous rtl_tcp process is killed, so the lookup is retried briefly
     before giving up.
     Returns True if reset was successful, False otherwise.
     """
     device = None
+    selector = f'serial {device_serial!r}' if device_serial else f'index {device_index}'
     for attempt in range(retries):
-        device = get_device_by_index(device_index)
+        device = (get_device_by_serial(device_serial) if device_serial
+                  else get_device_by_index(device_index))
         if device is not None:
             break
         if attempt < retries - 1:
             await asyncio.sleep(retry_delay)
 
     if device is None:
-        logger.warning('No RTL-SDR device found at index %d', device_index)
+        logger.warning('No unique RTL-SDR device found for %s', selector)
         return False
     try:
         device.reset()
-        logger.info('USB device at index %d reset successfully', device_index)
+        logger.info('USB device for %s reset successfully', selector)
         return True
     except usb.core.USBError as e:
-        logger.warning('Failed to reset USB device at index %d: %s', device_index, e)
+        logger.warning('Failed to reset USB device for %s: %s', selector, e)
         return False
+    finally:
+        usb.util.dispose_resources(device)
 
 
 async def tickle_rtl_tcp(remote_server):
