@@ -98,7 +98,17 @@ def load_config(config_path=None):
     general['sleep_for'] = int(general.get('sleep_for', 0))
     general['watchdog_timeout'] = int(general.get('watchdog_timeout', 0))
     general['verbosity'] = str(general.get('verbosity', 'info'))
-    general['device_id'] = int(general.get('device_id', 0))
+    device_id = general.get('device_id', 0)
+    if (isinstance(device_id, bool) or not isinstance(device_id, (int, str))
+            or not str(device_id).isdecimal()):
+        return ('error', 'device_id must be a non-negative integer index.', None)
+    general['device_id'] = int(device_id)
+    device_serial = general.get('device_serial', '')
+    if (not isinstance(device_serial, str) or device_serial.strip() != device_serial
+            or any(ord(char) < 32 or ord(char) == 127 for char in device_serial)):
+        return ('error', 'device_serial must be a string without surrounding whitespace or '
+                'control characters. Quote numeric serials to preserve leading zeros.', None)
+    general['device_serial'] = device_serial
     general['rtltcp_host'] = str(general.get('rtltcp_host', '127.0.0.1:1234'))
 
     if general['watchdog_timeout'] < 0:

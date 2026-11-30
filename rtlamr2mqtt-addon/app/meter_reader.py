@@ -92,13 +92,14 @@ class MeterReader:
         # The mock rtl_tcp has no USB device behind it
         if reset_usb and 'RTLAMR2MQTT_USE_MOCK' not in os.environ:
             device_index = self.config['general']['device_id']
+            device_serial = self.config['general'].get('device_serial', '')
             # Callers log why the recovery is needed
-            logger.warning('Resetting USB device at index %d', device_index)
-            if not await usbutil.reset_usb_device(device_index):
-                logger.error(
-                    'USB device at index %d not found, aborting rtl_tcp recovery',
-                    device_index,
-                )
+            if device_serial:
+                reset_ok = await usbutil.reset_usb_device(device_index, device_serial=device_serial)
+            else:
+                reset_ok = await usbutil.reset_usb_device(device_index)
+            if not reset_ok:
+                logger.error('USB reset failed, aborting rtl_tcp recovery')
                 return False
         if not await self.rtltcp.start_with_retry():
             return False

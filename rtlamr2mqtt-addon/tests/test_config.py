@@ -67,6 +67,7 @@ class TestLoadConfig:
             assert config['general']['watchdog_timeout'] == 0
             assert config['general']['verbosity'] == 'info'
             assert config['general']['device_id'] == 0
+            assert config['general']['device_serial'] == ''
             assert config['general']['rtltcp_host'] == '127.0.0.1:1234'
             assert config['mqtt']['port'] == 1883
             assert config['mqtt']['user'] is None
@@ -193,6 +194,43 @@ meters:
             assert isinstance(config['general']['device_id'], int)
         finally:
             os.unlink(path)
+
+
+class TestDeviceSelectionConfig:
+    @pytest.mark.parametrize('serial', ['RTL912', '00000912', '0', '1'])
+    def test_serial_is_preserved_as_a_string(self, tmp_path, serial):
+        path = tmp_path / 'config.yaml'
+        path.write_text(f'general:\n  device_serial: "{serial}"\n  device_id: 2\n' + MINIMAL_YAML)
+        status, _, config = load_config(str(path))
+        assert status == 'success'
+        assert config['general']['device_serial'] == serial
+        assert config['general']['device_id'] == 2
+
+    @pytest.mark.parametrize('value', ['912', 'true', 'null', '[]', '{}',
+                                     '" RTL912"', '"RTL912 "', '"RTL\\n912"'])
+    def test_invalid_serial_fails_validation(self, tmp_path, value):
+        path = tmp_path / 'config.yaml'
+        path.write_text(f'general:\n  device_serial: {value}\n' + MINIMAL_YAML)
+        status, message, config = load_config(str(path))
+        assert status == 'error'
+        assert 'device_serial' in message
+        assert config is None
+
+    @pytest.mark.parametrize('value', ['-1', 'true', 'null', '1.5', 'RTL912', '"001:010"'])
+    def test_invalid_device_id_fails_validation(self, tmp_path, value):
+        path = tmp_path / 'config.yaml'
+        path.write_text(f'general:\n  device_id: {value}\n' + MINIMAL_YAML)
+        status, message, _ = load_config(str(path))
+        assert status == 'error'
+        assert 'device_id' in message
+
+    @pytest.mark.parametrize('value', ['0', '2', '"2"'])
+    def test_numeric_device_id_remains_supported(self, tmp_path, value):
+        path = tmp_path / 'config.yaml'
+        path.write_text(f'general:\n  device_id: {value}\n' + MINIMAL_YAML)
+        status, _, config = load_config(str(path))
+        assert status == 'success'
+        assert config['general']['device_id'] == int(value.strip('"'))
 
 
 class TestRtltcpHost:

@@ -7,11 +7,15 @@ WORKDIR /go/src/app
 # rtl_tcp version handles SIGTERM. Check that before bumping.
 ARG RTL_SDR_VERSION=v2.0.3
 
+COPY rtl_tcp_serial.h rtl_tcp_serial.patch /go/src/app/
+
 RUN go install github.com/bemasher/rtlamr@v0.9.5 \
     && apt-get update \
     && apt-get install -y libusb-1.0-0-dev build-essential git cmake \
     && git clone --depth 1 --branch ${RTL_SDR_VERSION} https://git.osmocom.org/rtl-sdr.git \
     && cd rtl-sdr \
+    && git apply ../rtl_tcp_serial.patch \
+    && cp ../rtl_tcp_serial.h src/ \
     && mkdir build && cd build \
     && cmake .. -DDETACH_KERNEL_DRIVER=ON -DENABLE_ZEROCOPY=ON -Wno-dev \
     && make \

@@ -34,7 +34,7 @@ It works by running [rtl_tcp](https://osmocom.org/projects/rtl-sdr/wiki/Rtl-sdr)
 - **Separated architecture** -- The monolithic main loop has been split into independent async tasks: `MeterReader` (reads and parses rtlamr output), `MQTTPublisher` (handles all MQTT communication), and `ManagedProcess` (generic subprocess lifecycle manager). They communicate through an `asyncio.Queue`.
 - **Native async MQTT** -- Switched from paho-mqtt with threading to [aiomqtt](https://github.com/empicano/aiomqtt) for native asyncio MQTT support. Includes automatic reconnection with backoff.
 - **Process retry with backoff** -- When rtl_tcp or rtlamr fail to start, the application retries up to 5 times with increasing delays (2, 5, 10, 20, 30 seconds) before giving up. This handles transient USB issues common on Raspberry Pi.
-- **Stable device identification** -- `device_id` now uses an integer index (0, 1, 2...) matching the order devices are found by librtlsdr, instead of the old `bus:address` format which changed across reboots and in VMs.
+- **Device identification** -- `device_id` uses an integer index (0, 1, 2...) matching the order devices are found by librtlsdr. Use `device_serial` for stable selection across USB enumeration changes.
 - **Standard Python logging** -- Replaced the custom numeric log level system with Python's built-in `logging` module. No more `if LOG_LEVEL >= 3:` checks scattered throughout the code.
 - **Replaced `unbuffer` with `stdbuf`** -- Removed the dependency on the `expect` package. Line-buffered subprocess output now uses `stdbuf -oL` from coreutils.
 - **HA discovery re-publish** -- When Home Assistant restarts, discovery messages are automatically re-published. This was previously broken (gated behind a log level check).
@@ -158,8 +158,10 @@ general:
   # watchdog_timeout: 0
   # Log verbosity: debug, info, warning, error, critical, none
   verbosity: info
-  # RTL-SDR device index (0 = first device). Use if you have multiple SDR dongles.
+  # RTL-SDR device index (0 = first device). Enumeration order can change.
   # device_id: 0
+  # Exact RTL-SDR serial. Takes precedence over device_id; recommended with multiple SDRs.
+  # device_serial: "RTL912"
   # RTL_TCP server address. Default: local server at 127.0.0.1:1234
   # Set to a remote address to use an external rtl_tcp instance.
   # rtltcp_host: "192.168.1.100:1234"
@@ -216,6 +218,7 @@ meters:
 | `watchdog_timeout` | int | `0` | Restart rtl_tcp and rtlamr (resetting the USB dongle when local) after this many seconds without any decoded message. Recovers receivers that stay running but stop decoding. Set it well above your meters' longest transmit interval: with the default `-unique=true`, rtlamr stays silent while readings don't change. `0` = disabled. |
 | `verbosity` | string | `info` | Log level: `debug`, `info`, `warning`, `error`, `critical`, `none` |
 | `device_id` | int | `0` | RTL-SDR device index. `0` = first device found. |
+| `device_serial` | string | `""` | Exact, case-sensitive RTL-SDR serial. Overrides `device_id` for local startup and USB recovery. Quote numeric serials to preserve leading zeros. Empty or omitted uses `device_id`. |
 | `rtltcp_host` | string | `127.0.0.1:1234` | RTL_TCP server address. Set to remote host to skip local rtl_tcp. A local rtl_tcp listens on this port; `-p` in `custom_parameters.rtltcp` is ignored. |
 | `listen_mode` | bool | `false` | Log all received meters without filtering. No MQTT connection. See [Finding Your Meter ID](#finding-your-meter-id-listen-mode). |
 
@@ -267,7 +270,22 @@ For each configured meter, the following topics are published:
 
 ### Multiple RTL-SDR Devices
 
-If you have more than one RTL-SDR dongle, set `device_id` to the index of the one you want to use. The index corresponds to the order devices are detected by librtlsdr (starting from 0).
+Give each dongle a unique serial (using `rtl_eeprom` if needed), then select the receiver by its full serial:
+
+```yaml
+general:
+  device_serial: "RTL912"
+```
+
+With receivers `RTL912` and `RTL345`, this selects only `RTL912` regardless of USB enumeration order. Startup retries, sleep/wake, and watchdog or read-timeout recovery keep the same serial. USB recovery discovers the receiver again and resets only the matching device, even if its USB address changed. A missing, unreadable, or duplicate target serial causes startup/recovery to fail; it never falls back to `device_id` or another receiver. Serial comparisons are exact and case-sensitive, without prefix or suffix matching.
+
+Serial mode requires readable serial descriptors on all detected RTL-SDRs to establish uniqueness. If any descriptor cannot be read, selection and USB resets fail safely.
+
+`device_serial` must be a string without surrounding whitespace or control characters. Quote numeric values such as `"00000912"` or `"0"`; these are serials, not indexes. The bundled `rtl_tcp` has an exact `-d :SERIAL` selector for this purpose; a separately installed binary must support the same selector to run locally. The Docker build applies this small patch to the pinned rtl-sdr source.
+
+Without `device_serial`, the existing numeric `device_id` remains supported (default `0`). Its index can change when devices reconnect, so use serial selection for multiple receivers. Set selection through `general`: `-d` in `custom_parameters.rtltcp` is ignored with a warning so process selection and USB resets agree.
+
+For an external `rtl_tcp`, keep using a remote `general.rtltcp_host`. Local device selection and USB management are skipped; configure the receiver on that server.
 
 ### Home Assistant Utility Meter
 

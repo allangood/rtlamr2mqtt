@@ -100,6 +100,29 @@ class TestBuildRtltcpArgs:
         assert '-d' in args
         assert '2' in args
 
+    @pytest.mark.parametrize('serial', ['RTL912', '00000912', '0', '1'])
+    def test_serial_takes_precedence_over_index(self, sample_config, serial):
+        sample_config['general'].update(device_id=2, device_serial=serial)
+        args = build_rtltcp_args(sample_config)
+        assert args.count('-d') == 1
+        assert args[args.index('-d') + 1] == f':{serial}'
+
+    @pytest.mark.parametrize('custom', ['-d 1 -g 40', '-dRTL345 -g 40',
+                                      '-d 1 -dRTL345 -g 40'])
+    def test_custom_selector_cannot_override_usb_selection(self, sample_config, custom, caplog):
+        sample_config['general']['device_serial'] = 'RTL912'
+        sample_config['custom_parameters']['rtltcp'] = custom
+        args = build_rtltcp_args(sample_config)
+        assert args.count('-d') == 1
+        assert args[args.index('-d') + 1] == ':RTL912'
+        assert args[args.index('-g') + 1] == '40'
+        assert 'RTL345' not in ' '.join(args)
+        assert 'general.device_serial' in caplog.text
+
+    def test_remote_with_serial_returns_none(self, sample_config):
+        sample_config['general'].update(rtltcp_host='rtl-tcp.lan:1234', device_serial='RTL912')
+        assert build_rtltcp_args(sample_config) is None
+
     def test_port_from_rtltcp_host(self, sample_config):
         """rtl_tcp must listen on the port rtlamr is told to connect to."""
         sample_config['general']['rtltcp_host'] = '127.0.0.1:1235'

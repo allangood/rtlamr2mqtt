@@ -355,6 +355,36 @@ class TestMeterReaderProcessRestart:
         mock_rtlamr.start_with_retry.assert_awaited()
 
 
+class TestSerialRecovery:
+    @pytest.mark.parametrize('reset_ok', [True, False])
+    async def test_recovery_uses_serial_and_aborts_on_reset_failure(self, reader, mock_rtltcp,
+                                                                  monkeypatch, reset_ok):
+        monkeypatch.delenv('RTLAMR2MQTT_USE_MOCK', raising=False)
+        reader.config['general'].update(device_id=0, device_serial='RTL912')
+        with (
+            patch('meter_reader.usbutil.reset_usb_device',
+                  new=AsyncMock(return_value=reset_ok)) as reset,
+            patch('meter_reader.usbutil.tickle_rtl_tcp', new=AsyncMock()),
+        ):
+            assert await reader._recover_rtltcp(reset_usb=True) is reset_ok
+        reset.assert_awaited_once_with(0, device_serial='RTL912')
+        if reset_ok:
+            mock_rtltcp.start_with_retry.assert_awaited_once()
+        else:
+            mock_rtltcp.start_with_retry.assert_not_awaited()
+
+    async def test_sleep_wake_retains_serial_command(self, reader, mock_rtltcp):
+        from helpers.buildcmd import build_rtltcp_args
+
+        reader.config['general']['device_serial'] = 'RTL912'
+        mock_rtltcp.command = ['rtl_tcp'] + build_rtltcp_args(reader.config)
+        reader.sleep_for = 0.001
+        with patch('meter_reader.usbutil.tickle_rtl_tcp', new=AsyncMock()):
+            await reader._sleep_cycle()
+        assert mock_rtltcp.command[-2:] == ['-d', ':RTL912']
+        mock_rtltcp.start_with_retry.assert_awaited_once()
+
+
 class TestMeterReaderWatchdog:
     def make_reader(self, sample_config, mock_rtlamr, mock_rtltcp, is_remote=False):
         sample_config['general']['watchdog_timeout'] = 1
