@@ -2,6 +2,7 @@ import os
 import pytest
 import tempfile
 import asyncio
+import threading
 import requests
 from helpers import config as config_module
 from helpers.config import (
@@ -310,3 +311,53 @@ class TestSupervisorMqttDiscovery:
             discover_mqtt_from_supervisor({}, stop, retry_delays=(60,)), timeout=5)
         assert error is None
         assert self.calls == 1
+
+    @pytest.mark.parametrize('port', [0, 65536])
+    async def test_rejects_out_of_range_port(self, monkeypatch, port):
+        self.fake_responses(monkeypatch, FakeResponse({**BROKER, 'port': port}))
+        error = await discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=())
+        assert 'invalid MQTT port' in error
+
+    @pytest.fixture
+    def hanging_get(self, monkeypatch):
+        release = threading.Event()
+
+        def fake_get(*args, **kwargs):
+            release.wait(10)
+            raise requests.ConnectionError('released')
+
+        monkeypatch.setattr(config_module.requests, 'get', fake_get)
+        yield
+        release.set()
+
+    async def test_stop_abandons_in_flight_request(self, hanging_get):
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.05, stop.set)
+        error = await asyncio.wait_for(
+            discover_mqtt_from_supervisor({}, stop, retry_delays=()), timeout=2)
+        assert error is None
+
+    async def test_deadline_bounds_in_flight_request(self, hanging_get):
+        error = await asyncio.wait_for(
+            discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=(), deadline=0.1),
+            timeout=2)
+        assert 'deadline' in error
+
+    def test_listen_mode_needs_no_broker(self, monkeypatch):
+        monkeypatch.setenv('SUPERVISOR_TOKEN', '')
+        path = write_temp_yaml("general:\n  listen_mode: true\n")
+        try:
+            status, msg, config = load_config(path)
+        finally:
+            os.unlink(path)
+        assert status == 'success'
+        assert config['mqtt']['discover_from_supervisor'] is False
+
+    def test_listen_mode_skips_supervisor_lookup(self):
+        path = write_temp_yaml("general:\n  listen_mode: true\n")
+        try:
+            status, msg, config = load_config(path)
+        finally:
+            os.unlink(path)
+        assert status == 'success'
+        assert config['mqtt']['discover_from_supervisor'] is False

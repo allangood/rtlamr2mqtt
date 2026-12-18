@@ -5,6 +5,7 @@ Helper functions for loading configuration files
 import asyncio
 import logging
 import os
+import threading
 import requests
 from json import load
 from yaml import safe_load
@@ -38,7 +39,7 @@ class SupervisorAuthError(Exception):
     """The Supervisor rejected our token; retrying won't help."""
 
 
-def fetch_supervisor_mqtt(token):
+def fetch_supervisor_mqtt(token, read_timeout=10):
     """
     One lookup of the MQTT service from the Supervisor API.
     Returns the broker settings or raises.
@@ -47,7 +48,7 @@ def fetch_supervisor_mqtt(token):
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
-    resp = requests.get(SUPERVISOR_MQTT_URL, headers=headers, timeout=(5, 10))
+    resp = requests.get(SUPERVISOR_MQTT_URL, headers=headers, timeout=(5, read_timeout))
     if resp.status_code in (401, 403):
         raise SupervisorAuthError(f'Supervisor rejected the token (HTTP {resp.status_code})')
     resp.raise_for_status()
@@ -58,7 +59,9 @@ def fetch_supervisor_mqtt(token):
     try:
         port = int(data.get('port'))
     except (TypeError, ValueError):
-        raise ValueError(f"Supervisor returned an invalid MQTT port: {data.get('port')!r}") from None
+        port = None
+    if port is None or not 1 <= port <= 65535:
+        raise ValueError(f"Supervisor returned an invalid MQTT port: {data.get('port')!r}")
     return {
         'host': host,
         'port': port,
@@ -68,36 +71,99 @@ def fetch_supervisor_mqtt(token):
     }
 
 
+async def _run_in_daemon_thread(func, *args):
+    """
+    Like asyncio.to_thread, but on a daemon thread outside the default
+    executor. asyncio.run() joins the default executor on exit, so an
+    abandoned blocking request there would hold up shutdown.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def resolve(result, error):
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def target():
+        try:
+            outcome = (func(*args), None)
+        except Exception as err:
+            outcome = (None, err)
+        try:
+            loop.call_soon_threadsafe(resolve, *outcome)
+        except RuntimeError:
+            pass  # the loop already closed
+
+    threading.Thread(target=target, daemon=True).start()
+    return await future
+
+
+async def _wait_unless_stopped(awaitable, stop_event, timeout):
+    """
+    Await `awaitable` for at most `timeout` seconds, giving up early if
+    stop_event is set. Returns (finished, stopped, result); `result` re-raises
+    any exception from the awaitable.
+    """
+    task = asyncio.ensure_future(awaitable)
+    stopper = asyncio.ensure_future(stop_event.wait())
+    try:
+        await asyncio.wait({task, stopper}, timeout=max(timeout, 0),
+                           return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stopper.cancel()
+        if not task.done():
+            task.cancel()
+    if stop_event.is_set():
+        return False, True, None
+    if not task.done() or task.cancelled():
+        return False, False, None
+    return True, False, task.result()
+
+
 async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
                                         retry_delays=SUPERVISOR_RETRY_DELAYS,
                                         deadline=SUPERVISOR_DISCOVERY_DEADLINE):
     """
     Fill mqtt_config from the Supervisor, retrying transient failures (for
-    example the MQTT service not being registered yet) with backoff.
-    Returns None on success, otherwise a description of the last error.
-    Returns early, without an error, if stop_event is set.
+    example the MQTT service not being registered yet) with backoff. The
+    whole lookup, including in-flight requests, is limited to `deadline`
+    seconds, and setting stop_event abandons it immediately.
+    Returns None on success or stop, otherwise a description of the last error.
     """
     token = os.getenv("SUPERVISOR_TOKEN")
     loop = asyncio.get_running_loop()
     give_up_at = loop.time() + deadline
-    error = None
+    error = 'no attempt made before the deadline'
     for attempt, delay in enumerate((*retry_delays, None), start=1):
+        remaining = give_up_at - loop.time()
+        if remaining <= 0:
+            break
         try:
-            mqtt_config.update(await asyncio.to_thread(fetch_supervisor_mqtt, token))
-            return None
+            finished, stopped, result = await _wait_unless_stopped(
+                _run_in_daemon_thread(fetch_supervisor_mqtt, token, min(10, remaining)),
+                stop_event, remaining)
         except SupervisorAuthError as err:
             return str(err)
         except Exception as err:
             error = f'{type(err).__name__}: {err}'
-        if delay is None or loop.time() + delay > give_up_at:
+        else:
+            if stopped:
+                return None
+            if finished:
+                mqtt_config.update(result)
+                return None
+            error = f'request still running at the {deadline}s deadline'
+        if delay is None or loop.time() + delay >= give_up_at:
             break
         logger.warning('Supervisor MQTT lookup failed (attempt %d): %s; retrying in %ds',
                        attempt, error, delay)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        _, stopped, _ = await _wait_unless_stopped(asyncio.sleep(delay), stop_event, delay + 1)
+        if stopped:
             return None
-        except asyncio.TimeoutError:
-            pass
     return error
 
 
@@ -164,7 +230,9 @@ def load_config(config_path=None):
     mqtt['host'] = mqtt.get('host', None)
     # Without a host, main() looks the broker up from the Supervisor once
     # signal handling and logging are in place, since that can take minutes.
-    mqtt['discover_from_supervisor'] = mqtt['host'] is None and bool(os.getenv('SUPERVISOR_TOKEN'))
+    # Listen mode never publishes, so it needs no broker.
+    mqtt['discover_from_supervisor'] = (mqtt['host'] is None and not general['listen_mode']
+                                        and bool(os.getenv('SUPERVISOR_TOKEN')))
     if mqtt['host'] is None:
         for key in ('port', 'user', 'password'):
             mqtt.setdefault(key, None)
@@ -174,7 +242,7 @@ def load_config(config_path=None):
         mqtt['user'] = mqtt.get('user', None)
         mqtt['password'] = mqtt.get('password', None)
         mqtt['tls_enabled'] = bool(mqtt.get('tls_enabled', False))
-    if mqtt['host'] is None and not mqtt['discover_from_supervisor']:
+    if mqtt['host'] is None and not mqtt['discover_from_supervisor'] and not general['listen_mode']:
         return ('error', 'No MQTT broker information found. Set mqtt.host, or run as a '
                 'Home Assistant add-on to discover it from the Supervisor.', None)
     mqtt['tls_insecure'] = bool(mqtt.get('tls_insecure', False))
