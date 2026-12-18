@@ -2,10 +2,14 @@
 Helper functions for loading configuration files
 """
 
+import logging
 import os
+import time
 import requests
 from json import load
 from yaml import safe_load
+
+logger = logging.getLogger('rtlamr2mqtt')
 
 # rtltcp_host values that mean "run rtl_tcp locally and manage its dongle"
 LOCAL_RTLTCP_HOSTS = ('127.0.0.1', 'localhost')
@@ -24,32 +28,48 @@ def is_local_rtltcp_host(rtltcp_host):
     return split_rtltcp_host(rtltcp_host)[0] in LOCAL_RTLTCP_HOSTS
 
 
-def get_mqtt_info_from_supervisor(mqtt_config):
+# Seconds to wait between Supervisor MQTT lookups; about two minutes in total
+SUPERVISOR_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30)
+
+
+def get_mqtt_info_from_supervisor(mqtt_config, retry_delays=SUPERVISOR_RETRY_DELAYS):
     """
     Get MQTT broker information from the Supervisor API.
+    Returns (mqtt_config, error); error is None on success.
     """
     token = os.getenv("SUPERVISOR_TOKEN")
     if token is None:
-        return mqtt_config
+        return mqtt_config, 'SUPERVISOR_TOKEN is not set'
 
     api_url = 'http://supervisor/services/mqtt'
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
-    try:
-        resp = requests.get(api_url, headers=headers, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()['data']
-        mqtt_config['host'] = data.get('host')
-        mqtt_config['port'] = data.get('port')
-        mqtt_config['user'] = data.get('username', None)
-        mqtt_config['password'] = data.get('password', None)
-        mqtt_config['tls_enabled'] = data.get('ssl', False)
-    except Exception:
-        return mqtt_config
+    error = None
+    for attempt, delay in enumerate((*retry_delays, None), start=1):
+        try:
+            resp = requests.get(api_url, headers=headers, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()['data']
+            if not data.get('host'):
+                raise ValueError('Supervisor returned no MQTT host')
+            mqtt_config['host'] = data.get('host')
+            mqtt_config['port'] = data.get('port')
+            mqtt_config['user'] = data.get('username', None)
+            mqtt_config['password'] = data.get('password', None)
+            mqtt_config['tls_enabled'] = data.get('ssl', False)
+            return mqtt_config, None
+        except Exception as err:
+            error = f'{type(err).__name__}: {err}'
+            if delay is None:
+                break
+            # Logging isn't configured yet; warnings still reach stderr.
+            logger.warning('Supervisor MQTT lookup failed (attempt %d): %s; retrying in %ds',
+                           attempt, error, delay)
+            time.sleep(delay)
 
-    return mqtt_config
+    return mqtt_config, error
 
 
 def load_config(config_path=None):
@@ -113,15 +133,19 @@ def load_config(config_path=None):
 
     # MQTT section
     mqtt['host'] = mqtt.get('host', None)
+    supervisor_error = None
     if mqtt['host'] is None:
-        mqtt = get_mqtt_info_from_supervisor(mqtt)
+        mqtt, supervisor_error = get_mqtt_info_from_supervisor(mqtt)
     else:
         mqtt['port'] = int(mqtt.get('port', 1883))
         mqtt['user'] = mqtt.get('user', None)
         mqtt['password'] = mqtt.get('password', None)
         mqtt['tls_enabled'] = bool(mqtt.get('tls_enabled', False))
     if mqtt.get('host') is None:
-        return ('error', 'No MQTT broker information found.', None)
+        msg = 'No MQTT broker information found.'
+        if supervisor_error:
+            msg += f' Supervisor lookup failed: {supervisor_error}'
+        return ('error', msg, None)
     mqtt['tls_insecure'] = bool(mqtt.get('tls_insecure', False))
     mqtt['tls_ca'] = mqtt.get('tls_ca', None)
     mqtt['tls_cert'] = mqtt.get('tls_cert', None)

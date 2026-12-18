@@ -1,7 +1,11 @@
 import os
 import pytest
 import tempfile
-from helpers.config import is_local_rtltcp_host, load_config, split_rtltcp_host
+import requests
+from helpers import config as config_module
+from helpers.config import (
+    get_mqtt_info_from_supervisor, is_local_rtltcp_host, load_config, split_rtltcp_host,
+)
 
 
 def write_temp_yaml(content):
@@ -212,3 +216,57 @@ class TestRtltcpHost:
     ])
     def test_is_local(self, value, local):
         assert is_local_rtltcp_host(value) is local
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self._data = data
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {'result': 'ok', 'data': self._data}
+
+
+class TestSupervisorMqttDiscovery:
+    @pytest.fixture(autouse=True)
+    def env(self, monkeypatch):
+        monkeypatch.setenv('SUPERVISOR_TOKEN', 'token')
+        self.sleeps = []
+        monkeypatch.setattr(config_module.time, 'sleep', self.sleeps.append)
+
+    def test_retries_until_supervisor_answers(self, monkeypatch):
+        responses = [
+            requests.ConnectionError('supervisor unreachable'),
+            FakeResponse({}),
+            FakeResponse({'host': 'core-mosquitto', 'port': 1883, 'username': 'u',
+                          'password': 'p', 'ssl': False}),
+        ]
+
+        def fake_get(*args, **kwargs):
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(config_module.requests, 'get', fake_get)
+        mqtt, error = get_mqtt_info_from_supervisor({}, retry_delays=(1, 2, 3))
+        assert error is None
+        assert mqtt['host'] == 'core-mosquitto'
+        assert self.sleeps == [1, 2]
+
+    def test_load_config_reports_last_supervisor_error(self, monkeypatch):
+        def fake_get(*args, **kwargs):
+            raise requests.ConnectionError('supervisor unreachable')
+
+        monkeypatch.setattr(config_module.requests, 'get', fake_get)
+        monkeypatch.setattr(config_module.get_mqtt_info_from_supervisor, '__defaults__', ((1, 2),))
+        path = write_temp_yaml("meters:\n  - id: 1\n    protocol: scm\n    name: m\n    device_class: water\n")
+        try:
+            status, msg, config = load_config(path)
+        finally:
+            os.unlink(path)
+        assert status == 'error'
+        assert 'ConnectionError: supervisor unreachable' in msg
+        assert self.sleeps == [1, 2]
