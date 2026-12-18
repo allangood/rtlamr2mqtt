@@ -92,6 +92,17 @@ async def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, request_stop)
 
+    if config['mqtt'].get('discover_from_supervisor'):
+        error = await cnf.discover_mqtt_from_supervisor(config['mqtt'], shutdown_event)
+        if stop_requested.is_set():
+            logger.info('Goodbye!')
+            return
+        if error:
+            logger.critical('Could not get MQTT broker information from the Supervisor: %s', error)
+            sys.exit(1)
+        logger.info('Using MQTT broker %s:%s from the Supervisor',
+                    config['mqtt']['host'], config['mqtt']['port'])
+
     # Determine if rtl_tcp is remote
     rtltcp_host = config['general']['rtltcp_host']
     is_remote = not cnf.is_local_rtltcp_host(rtltcp_host)

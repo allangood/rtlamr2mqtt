@@ -2,9 +2,9 @@
 Helper functions for loading configuration files
 """
 
+import asyncio
 import logging
 import os
-import time
 import requests
 from json import load
 from yaml import safe_load
@@ -28,48 +28,77 @@ def is_local_rtltcp_host(rtltcp_host):
     return split_rtltcp_host(rtltcp_host)[0] in LOCAL_RTLTCP_HOSTS
 
 
-# Seconds to wait between Supervisor MQTT lookups; about two minutes in total
+SUPERVISOR_MQTT_URL = 'http://supervisor/services/mqtt'
+# Backoff between Supervisor MQTT lookups, capped by SUPERVISOR_DISCOVERY_DEADLINE
 SUPERVISOR_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30)
+SUPERVISOR_DISCOVERY_DEADLINE = 150
 
 
-def get_mqtt_info_from_supervisor(mqtt_config, retry_delays=SUPERVISOR_RETRY_DELAYS):
+class SupervisorAuthError(Exception):
+    """The Supervisor rejected our token; retrying won't help."""
+
+
+def fetch_supervisor_mqtt(token):
     """
-    Get MQTT broker information from the Supervisor API.
-    Returns (mqtt_config, error); error is None on success.
+    One lookup of the MQTT service from the Supervisor API.
+    Returns the broker settings or raises.
     """
-    token = os.getenv("SUPERVISOR_TOKEN")
-    if token is None:
-        return mqtt_config, 'SUPERVISOR_TOKEN is not set'
-
-    api_url = 'http://supervisor/services/mqtt'
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
+    resp = requests.get(SUPERVISOR_MQTT_URL, headers=headers, timeout=(5, 10))
+    if resp.status_code in (401, 403):
+        raise SupervisorAuthError(f'Supervisor rejected the token (HTTP {resp.status_code})')
+    resp.raise_for_status()
+    data = resp.json().get('data') or {}
+    host = data.get('host')
+    if not host or not isinstance(host, str):
+        raise ValueError('Supervisor returned no MQTT host')
+    try:
+        port = int(data.get('port'))
+    except (TypeError, ValueError):
+        raise ValueError(f"Supervisor returned an invalid MQTT port: {data.get('port')!r}") from None
+    return {
+        'host': host,
+        'port': port,
+        'user': data.get('username', None),
+        'password': data.get('password', None),
+        'tls_enabled': bool(data.get('ssl', False)),
+    }
+
+
+async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
+                                        retry_delays=SUPERVISOR_RETRY_DELAYS,
+                                        deadline=SUPERVISOR_DISCOVERY_DEADLINE):
+    """
+    Fill mqtt_config from the Supervisor, retrying transient failures (for
+    example the MQTT service not being registered yet) with backoff.
+    Returns None on success, otherwise a description of the last error.
+    Returns early, without an error, if stop_event is set.
+    """
+    token = os.getenv("SUPERVISOR_TOKEN")
+    loop = asyncio.get_running_loop()
+    give_up_at = loop.time() + deadline
     error = None
     for attempt, delay in enumerate((*retry_delays, None), start=1):
         try:
-            resp = requests.get(api_url, headers=headers, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()['data']
-            if not data.get('host'):
-                raise ValueError('Supervisor returned no MQTT host')
-            mqtt_config['host'] = data.get('host')
-            mqtt_config['port'] = data.get('port')
-            mqtt_config['user'] = data.get('username', None)
-            mqtt_config['password'] = data.get('password', None)
-            mqtt_config['tls_enabled'] = data.get('ssl', False)
-            return mqtt_config, None
+            mqtt_config.update(await asyncio.to_thread(fetch_supervisor_mqtt, token))
+            return None
+        except SupervisorAuthError as err:
+            return str(err)
         except Exception as err:
             error = f'{type(err).__name__}: {err}'
-            if delay is None:
-                break
-            # Logging isn't configured yet; warnings still reach stderr.
-            logger.warning('Supervisor MQTT lookup failed (attempt %d): %s; retrying in %ds',
-                           attempt, error, delay)
-            time.sleep(delay)
-
-    return mqtt_config, error
+        if delay is None or loop.time() + delay > give_up_at:
+            break
+        logger.warning('Supervisor MQTT lookup failed (attempt %d): %s; retrying in %ds',
+                       attempt, error, delay)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            return None
+        except asyncio.TimeoutError:
+            pass
+    return error
 
 
 def load_config(config_path=None):
@@ -133,19 +162,21 @@ def load_config(config_path=None):
 
     # MQTT section
     mqtt['host'] = mqtt.get('host', None)
-    supervisor_error = None
+    # Without a host, main() looks the broker up from the Supervisor once
+    # signal handling and logging are in place, since that can take minutes.
+    mqtt['discover_from_supervisor'] = mqtt['host'] is None and bool(os.getenv('SUPERVISOR_TOKEN'))
     if mqtt['host'] is None:
-        mqtt, supervisor_error = get_mqtt_info_from_supervisor(mqtt)
+        for key in ('port', 'user', 'password'):
+            mqtt.setdefault(key, None)
+        mqtt.setdefault('tls_enabled', False)
     else:
         mqtt['port'] = int(mqtt.get('port', 1883))
         mqtt['user'] = mqtt.get('user', None)
         mqtt['password'] = mqtt.get('password', None)
         mqtt['tls_enabled'] = bool(mqtt.get('tls_enabled', False))
-    if mqtt.get('host') is None:
-        msg = 'No MQTT broker information found.'
-        if supervisor_error:
-            msg += f' Supervisor lookup failed: {supervisor_error}'
-        return ('error', msg, None)
+    if mqtt['host'] is None and not mqtt['discover_from_supervisor']:
+        return ('error', 'No MQTT broker information found. Set mqtt.host, or run as a '
+                'Home Assistant add-on to discover it from the Supervisor.', None)
     mqtt['tls_insecure'] = bool(mqtt.get('tls_insecure', False))
     mqtt['tls_ca'] = mqtt.get('tls_ca', None)
     mqtt['tls_cert'] = mqtt.get('tls_cert', None)

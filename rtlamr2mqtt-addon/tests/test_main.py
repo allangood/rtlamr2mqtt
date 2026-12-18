@@ -75,3 +75,15 @@ class TestMainExitCode:
         with pytest.raises(SystemExit) as exc:
             await run_main(idle, crash)
         assert exc.value.code == 1
+
+    async def test_failed_mqtt_discovery_exits_non_zero(self, run_main, sample_config):
+        sample_config['mqtt'].update(host=None, discover_from_supervisor=True)
+        discover = AsyncMock(return_value='ConnectionError: unreachable')
+
+        async def never_reached(task):
+            raise AssertionError('reader started without an MQTT broker')
+
+        with patch.object(rtlamr2mqtt.cnf, 'discover_mqtt_from_supervisor', discover), \
+             pytest.raises(SystemExit) as exc:
+            await run_main(never_reached)
+        assert exc.value.code == 1

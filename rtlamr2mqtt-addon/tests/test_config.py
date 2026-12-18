@@ -1,10 +1,11 @@
 import os
 import pytest
 import tempfile
+import asyncio
 import requests
 from helpers import config as config_module
 from helpers.config import (
-    get_mqtt_info_from_supervisor, is_local_rtltcp_host, load_config, split_rtltcp_host,
+    discover_mqtt_from_supervisor, is_local_rtltcp_host, load_config, split_rtltcp_host,
 )
 
 
@@ -218,55 +219,94 @@ class TestRtltcpHost:
         assert is_local_rtltcp_host(value) is local
 
 
+NO_HOST_YAML = "meters:\n  - id: 1\n    protocol: scm\n    name: m\n    device_class: water\n"
+
+
 class FakeResponse:
-    def __init__(self, data):
+    def __init__(self, data, status_code=200):
         self._data = data
+        self.status_code = status_code
 
     def raise_for_status(self):
-        pass
+        if self.status_code >= 400:
+            raise requests.HTTPError(f'HTTP {self.status_code}')
 
     def json(self):
         return {'result': 'ok', 'data': self._data}
+
+
+BROKER = {'host': 'core-mosquitto', 'port': 1883, 'username': 'u', 'password': 'p', 'ssl': False}
 
 
 class TestSupervisorMqttDiscovery:
     @pytest.fixture(autouse=True)
     def env(self, monkeypatch):
         monkeypatch.setenv('SUPERVISOR_TOKEN', 'token')
-        self.sleeps = []
-        monkeypatch.setattr(config_module.time, 'sleep', self.sleeps.append)
 
-    def test_retries_until_supervisor_answers(self, monkeypatch):
-        responses = [
-            requests.ConnectionError('supervisor unreachable'),
-            FakeResponse({}),
-            FakeResponse({'host': 'core-mosquitto', 'port': 1883, 'username': 'u',
-                          'password': 'p', 'ssl': False}),
-        ]
+    def fake_responses(self, monkeypatch, *responses):
+        responses = list(responses)
+        self.calls = 0
 
         def fake_get(*args, **kwargs):
-            result = responses.pop(0)
+            self.calls += 1
+            result = responses.pop(0) if len(responses) > 1 else responses[0]
             if isinstance(result, Exception):
                 raise result
             return result
 
         monkeypatch.setattr(config_module.requests, 'get', fake_get)
-        mqtt, error = get_mqtt_info_from_supervisor({}, retry_delays=(1, 2, 3))
-        assert error is None
-        assert mqtt['host'] == 'core-mosquitto'
-        assert self.sleeps == [1, 2]
 
-    def test_load_config_reports_last_supervisor_error(self, monkeypatch):
-        def fake_get(*args, **kwargs):
-            raise requests.ConnectionError('supervisor unreachable')
+    def test_load_config_defers_lookup_when_token_present(self):
+        path = write_temp_yaml(NO_HOST_YAML)
+        try:
+            status, msg, config = load_config(path)
+        finally:
+            os.unlink(path)
+        assert status == 'success'
+        assert config['mqtt']['discover_from_supervisor'] is True
+        assert config['mqtt']['host'] is None
 
-        monkeypatch.setattr(config_module.requests, 'get', fake_get)
-        monkeypatch.setattr(config_module.get_mqtt_info_from_supervisor, '__defaults__', ((1, 2),))
-        path = write_temp_yaml("meters:\n  - id: 1\n    protocol: scm\n    name: m\n    device_class: water\n")
+    def test_load_config_fails_without_token(self, monkeypatch):
+        monkeypatch.setenv('SUPERVISOR_TOKEN', '')
+        path = write_temp_yaml(NO_HOST_YAML)
         try:
             status, msg, config = load_config(path)
         finally:
             os.unlink(path)
         assert status == 'error'
-        assert 'ConnectionError: supervisor unreachable' in msg
-        assert self.sleeps == [1, 2]
+
+    async def test_retries_until_supervisor_answers(self, monkeypatch):
+        self.fake_responses(monkeypatch, requests.ConnectionError('unreachable'),
+                            FakeResponse({}, status_code=400), FakeResponse(BROKER))
+        mqtt = {}
+        error = await discover_mqtt_from_supervisor(mqtt, asyncio.Event(), retry_delays=(0, 0, 0))
+        assert error is None
+        assert self.calls == 3
+        assert (mqtt['host'], mqtt['port'], mqtt['user']) == ('core-mosquitto', 1883, 'u')
+
+    async def test_reports_last_error_when_retries_run_out(self, monkeypatch):
+        self.fake_responses(monkeypatch, FakeResponse({**BROKER, 'port': None}))
+        error = await discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=(0, 0))
+        assert self.calls == 3
+        assert 'invalid MQTT port' in error
+
+    async def test_rejected_token_fails_without_retrying(self, monkeypatch):
+        self.fake_responses(monkeypatch, FakeResponse({}, status_code=401))
+        error = await discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=(0, 0))
+        assert self.calls == 1
+        assert 'HTTP 401' in error
+
+    async def test_deadline_stops_retrying(self, monkeypatch):
+        self.fake_responses(monkeypatch, requests.ConnectionError('unreachable'))
+        error = await discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=(0, 60), deadline=1)
+        assert self.calls == 2
+        assert 'ConnectionError' in error
+
+    async def test_stop_interrupts_backoff(self, monkeypatch):
+        self.fake_responses(monkeypatch, requests.ConnectionError('unreachable'))
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.05, stop.set)
+        error = await asyncio.wait_for(
+            discover_mqtt_from_supervisor({}, stop, retry_delays=(60,)), timeout=5)
+        assert error is None
+        assert self.calls == 1
