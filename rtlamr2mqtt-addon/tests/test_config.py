@@ -3,6 +3,7 @@ import pytest
 import tempfile
 import asyncio
 import threading
+import time
 import requests
 from helpers import config as config_module
 from helpers.config import (
@@ -367,6 +368,23 @@ class TestSupervisorMqttDiscovery:
                 timeout=2)
         finally:
             release.set()
+        assert error is None
+        assert len(calls) == 2
+        assert mqtt['host'] == 'core-mosquitto'
+
+    async def test_gives_slow_supervisor_longer_after_abandoning(self, monkeypatch):
+        calls = []
+
+        def slow_get(*args, **kwargs):
+            calls.append(1)
+            time.sleep(0.15)
+            return FakeResponse(BROKER)
+
+        monkeypatch.setattr(config_module.requests, 'get', slow_get)
+        mqtt = {}
+        error = await asyncio.wait_for(discover_mqtt_from_supervisor(
+            mqtt, asyncio.Event(), retry_delays=(0, 0, 0), deadline=5, attempt_timeout=0.1),
+            timeout=3)
         assert error is None
         assert len(calls) == 2
         assert mqtt['host'] == 'core-mosquitto'

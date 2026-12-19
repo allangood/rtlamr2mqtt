@@ -35,7 +35,8 @@ SUPERVISOR_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30, 30)
 SUPERVISOR_DISCOVERY_DEADLINE = 150
 # Time kept free before the deadline so the last backoff still leads to a lookup
 SUPERVISOR_FINAL_ATTEMPT_RESERVE = 5
-# Wall-clock limit per lookup; requests' timeouts don't bound a request's total time
+# Wall-clock limit for the first lookup, doubled after each abandoned one;
+# requests' timeouts don't bound a request's total time
 SUPERVISOR_ATTEMPT_TIMEOUT = 15
 
 
@@ -140,7 +141,9 @@ async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
     Fill mqtt_config from the Supervisor, retrying transient failures (for
     example the MQTT service not being registered yet) with backoff. The
     whole lookup, including in-flight requests, is limited to `deadline`
-    seconds, each attempt is abandoned after `attempt_timeout` seconds, and
+    seconds, an attempt is abandoned after `attempt_timeout` seconds (doubled
+    after each abandoned attempt, so a slow but working Supervisor still gets
+    through), and
     setting stop_event abandons it immediately.
     Returns None on success or stop, otherwise a description of the last error.
     """
@@ -148,11 +151,12 @@ async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
     loop = asyncio.get_running_loop()
     give_up_at = loop.time() + deadline
     error = 'no attempt made before the deadline'
+    attempt_limit = attempt_timeout
     for attempt, delay in enumerate((*retry_delays, None), start=1):
         remaining = give_up_at - loop.time()
         if remaining <= 0:
             break
-        wait = min(attempt_timeout, remaining)
+        wait = min(attempt_limit, remaining)
         try:
             finished, stopped, result = await _wait_unless_stopped(
                 _run_in_daemon_thread(fetch_supervisor_mqtt, token, min(10, wait)),
@@ -168,7 +172,8 @@ async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
                 mqtt_config.update(result)
                 return None
             if wait < remaining:
-                error = f'request still running after {attempt_timeout}s'
+                error = f'request still running after {wait:.0f}s'
+                attempt_limit *= 2
             else:
                 error = f'request still running at the {deadline}s deadline'
         if delay is None:
