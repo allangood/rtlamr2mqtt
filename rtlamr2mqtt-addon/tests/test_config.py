@@ -361,3 +361,24 @@ class TestSupervisorMqttDiscovery:
             os.unlink(path)
         assert status == 'success'
         assert config['mqtt']['discover_from_supervisor'] is False
+
+    @pytest.mark.parametrize('port', [True, 1883.9, '1883.0', -1])
+    async def test_rejects_non_integer_port(self, monkeypatch, port):
+        self.fake_responses(monkeypatch, FakeResponse({**BROKER, 'port': port}))
+        error = await discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=())
+        assert 'invalid MQTT port' in error
+
+    async def test_accepts_numeric_string_port(self, monkeypatch):
+        self.fake_responses(monkeypatch, FakeResponse({**BROKER, 'port': '1884'}))
+        mqtt = {}
+        assert await discover_mqtt_from_supervisor(mqtt, asyncio.Event(), retry_delays=()) is None
+        assert mqtt['port'] == 1884
+
+    async def test_abnormal_thread_exit_is_reported(self, monkeypatch):
+        def fake_get(*args, **kwargs):
+            raise SystemExit('worker died')
+
+        monkeypatch.setattr(config_module.requests, 'get', fake_get)
+        error = await asyncio.wait_for(
+            discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=()), timeout=2)
+        assert 'exited abnormally' in error

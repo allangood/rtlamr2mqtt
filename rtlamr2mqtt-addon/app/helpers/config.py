@@ -56,11 +56,11 @@ def fetch_supervisor_mqtt(token, read_timeout=10):
     host = data.get('host')
     if not host or not isinstance(host, str):
         raise ValueError('Supervisor returned no MQTT host')
-    try:
-        port = int(data.get('port'))
-    except (TypeError, ValueError):
-        port = None
-    if port is None or not 1 <= port <= 65535:
+    port = data.get('port')
+    if isinstance(port, str) and port.strip().isdigit():
+        port = int(port)
+    # bool is an int subclass, and int() would silently truncate floats
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError(f"Supervisor returned an invalid MQTT port: {data.get('port')!r}")
     return {
         'host': host,
@@ -93,6 +93,8 @@ async def _run_in_daemon_thread(func, *args):
             outcome = (func(*args), None)
         except Exception as err:
             outcome = (None, err)
+        except BaseException as err:
+            outcome = (None, RuntimeError(f'lookup thread exited abnormally: {err!r}'))
         try:
             loop.call_soon_threadsafe(resolve, *outcome)
         except RuntimeError:
@@ -117,6 +119,8 @@ async def _wait_unless_stopped(awaitable, stop_event, timeout):
         stopper.cancel()
         if not task.done():
             task.cancel()
+    if task.done() and not task.cancelled():
+        task.exception()  # mark retrieved so a discarded failure isn't logged as unhandled
     if stop_event.is_set():
         return False, True, None
     if not task.done() or task.cancelled():
