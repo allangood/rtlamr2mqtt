@@ -299,9 +299,20 @@ class TestSupervisorMqttDiscovery:
 
     async def test_deadline_stops_retrying(self, monkeypatch):
         self.fake_responses(monkeypatch, requests.ConnectionError('unreachable'))
-        error = await discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=(0, 60), deadline=1)
-        assert self.calls == 2
+        error = await asyncio.wait_for(discover_mqtt_from_supervisor(
+            {}, asyncio.Event(), retry_delays=(0, 60, 60), deadline=0.5), timeout=2)
+        assert self.calls == 3
         assert 'ConnectionError' in error
+
+    async def test_shortens_last_backoff_to_try_before_deadline(self, monkeypatch):
+        self.fake_responses(monkeypatch, requests.ConnectionError('unreachable'),
+                            requests.ConnectionError('unreachable'), FakeResponse(BROKER))
+        mqtt = {}
+        error = await asyncio.wait_for(discover_mqtt_from_supervisor(
+            mqtt, asyncio.Event(), retry_delays=(0, 60), deadline=0.5), timeout=2)
+        assert error is None
+        assert self.calls == 3
+        assert mqtt['host'] == 'core-mosquitto'
 
     async def test_stop_interrupts_backoff(self, monkeypatch):
         self.fake_responses(monkeypatch, requests.ConnectionError('unreachable'))

@@ -31,8 +31,10 @@ def is_local_rtltcp_host(rtltcp_host):
 
 SUPERVISOR_MQTT_URL = 'http://supervisor/services/mqtt'
 # Backoff between Supervisor MQTT lookups, capped by SUPERVISOR_DISCOVERY_DEADLINE
-SUPERVISOR_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30)
+SUPERVISOR_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30, 30)
 SUPERVISOR_DISCOVERY_DEADLINE = 150
+# Time kept free before the deadline so the last backoff still leads to a lookup
+SUPERVISOR_FINAL_ATTEMPT_RESERVE = 5
 
 
 class SupervisorAuthError(Exception):
@@ -161,9 +163,14 @@ async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
                 mqtt_config.update(result)
                 return None
             error = f'request still running at the {deadline}s deadline'
-        if delay is None or loop.time() + delay >= give_up_at:
+        if delay is None:
             break
-        logger.warning('Supervisor MQTT lookup failed (attempt %d): %s; retrying in %ds',
+        remaining = give_up_at - loop.time()
+        reserve = min(SUPERVISOR_FINAL_ATTEMPT_RESERVE, deadline / 10)
+        if remaining <= reserve:
+            break
+        delay = min(delay, remaining - reserve)
+        logger.warning('Supervisor MQTT lookup failed (attempt %d): %s; retrying in %.0fs',
                        attempt, error, delay)
         _, stopped, _ = await _wait_unless_stopped(asyncio.sleep(delay), stop_event, delay + 1)
         if stopped:
