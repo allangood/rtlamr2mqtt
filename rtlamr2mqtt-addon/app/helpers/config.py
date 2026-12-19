@@ -35,6 +35,8 @@ SUPERVISOR_RETRY_DELAYS = (2, 4, 8, 16, 30, 30, 30, 30)
 SUPERVISOR_DISCOVERY_DEADLINE = 150
 # Time kept free before the deadline so the last backoff still leads to a lookup
 SUPERVISOR_FINAL_ATTEMPT_RESERVE = 5
+# Wall-clock limit per lookup; requests' timeouts don't bound a request's total time
+SUPERVISOR_ATTEMPT_TIMEOUT = 15
 
 
 class SupervisorAuthError(Exception):
@@ -132,12 +134,14 @@ async def _wait_unless_stopped(awaitable, stop_event, timeout):
 
 async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
                                         retry_delays=SUPERVISOR_RETRY_DELAYS,
-                                        deadline=SUPERVISOR_DISCOVERY_DEADLINE):
+                                        deadline=SUPERVISOR_DISCOVERY_DEADLINE,
+                                        attempt_timeout=SUPERVISOR_ATTEMPT_TIMEOUT):
     """
     Fill mqtt_config from the Supervisor, retrying transient failures (for
     example the MQTT service not being registered yet) with backoff. The
     whole lookup, including in-flight requests, is limited to `deadline`
-    seconds, and setting stop_event abandons it immediately.
+    seconds, each attempt is abandoned after `attempt_timeout` seconds, and
+    setting stop_event abandons it immediately.
     Returns None on success or stop, otherwise a description of the last error.
     """
     token = os.getenv("SUPERVISOR_TOKEN")
@@ -148,10 +152,11 @@ async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
         remaining = give_up_at - loop.time()
         if remaining <= 0:
             break
+        wait = min(attempt_timeout, remaining)
         try:
             finished, stopped, result = await _wait_unless_stopped(
-                _run_in_daemon_thread(fetch_supervisor_mqtt, token, min(10, remaining)),
-                stop_event, remaining)
+                _run_in_daemon_thread(fetch_supervisor_mqtt, token, min(10, wait)),
+                stop_event, wait)
         except SupervisorAuthError as err:
             return str(err)
         except Exception as err:
@@ -162,7 +167,10 @@ async def discover_mqtt_from_supervisor(mqtt_config, stop_event,
             if finished:
                 mqtt_config.update(result)
                 return None
-            error = f'request still running at the {deadline}s deadline'
+            if wait < remaining:
+                error = f'request still running after {attempt_timeout}s'
+            else:
+                error = f'request still running at the {deadline}s deadline'
         if delay is None:
             break
         remaining = give_up_at - loop.time()

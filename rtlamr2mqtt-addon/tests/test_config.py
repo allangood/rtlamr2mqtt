@@ -348,6 +348,29 @@ class TestSupervisorMqttDiscovery:
             discover_mqtt_from_supervisor({}, stop, retry_delays=()), timeout=2)
         assert error is None
 
+    async def test_abandons_hung_attempt_and_retries(self, monkeypatch):
+        release = threading.Event()
+        calls = []
+
+        def fake_get(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                release.wait(10)
+                raise requests.ConnectionError('released')
+            return FakeResponse(BROKER)
+
+        monkeypatch.setattr(config_module.requests, 'get', fake_get)
+        mqtt = {}
+        try:
+            error = await asyncio.wait_for(discover_mqtt_from_supervisor(
+                mqtt, asyncio.Event(), retry_delays=(0,), deadline=5, attempt_timeout=0.1),
+                timeout=2)
+        finally:
+            release.set()
+        assert error is None
+        assert len(calls) == 2
+        assert mqtt['host'] == 'core-mosquitto'
+
     async def test_deadline_bounds_in_flight_request(self, hanging_get):
         error = await asyncio.wait_for(
             discover_mqtt_from_supervisor({}, asyncio.Event(), retry_delays=(), deadline=0.1),
