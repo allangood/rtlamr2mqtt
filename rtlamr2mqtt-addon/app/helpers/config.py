@@ -2,6 +2,7 @@
 Helper functions for loading configuration files
 """
 
+import logging
 import os
 import requests
 from json import load
@@ -9,6 +10,8 @@ from yaml import safe_load
 
 # rtltcp_host values that mean "run rtl_tcp locally and manage its dongle"
 LOCAL_RTLTCP_HOSTS = ('127.0.0.1', 'localhost')
+
+logger = logging.getLogger('rtlamr2mqtt')
 
 
 def split_rtltcp_host(rtltcp_host):
@@ -46,7 +49,8 @@ def get_mqtt_info_from_supervisor(mqtt_config):
         mqtt_config['user'] = data.get('username', None)
         mqtt_config['password'] = data.get('password', None)
         mqtt_config['tls_enabled'] = data.get('ssl', False)
-    except Exception:
+    except Exception as err:
+        logger.warning('Supervisor MQTT lookup failed: %s: %s', type(err).__name__, err)
         return mqtt_config
 
     return mqtt_config
