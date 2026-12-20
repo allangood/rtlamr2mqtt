@@ -1,7 +1,14 @@
 import os
 import pytest
+import requests
 import tempfile
-from helpers.config import is_local_rtltcp_host, load_config, split_rtltcp_host
+from unittest import mock
+from helpers.config import (
+    get_mqtt_info_from_supervisor,
+    is_local_rtltcp_host,
+    load_config,
+    split_rtltcp_host,
+)
 
 
 def write_temp_yaml(content):
@@ -212,3 +219,11 @@ class TestRtltcpHost:
     ])
     def test_is_local(self, value, local):
         assert is_local_rtltcp_host(value) is local
+
+
+def test_supervisor_lookup_failure_is_logged(monkeypatch, caplog):
+    monkeypatch.setenv('SUPERVISOR_TOKEN', 'token')
+    with mock.patch('helpers.config.requests.get',
+                    side_effect=requests.ConnectionError('connection refused')):
+        assert get_mqtt_info_from_supervisor({}) == {}
+    assert 'Supervisor MQTT lookup failed: ConnectionError: connection refused' in caplog.text
