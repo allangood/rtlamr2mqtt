@@ -37,13 +37,16 @@ VERBOSITY_MAP = {
 logger = logging.getLogger('rtlamr2mqtt')
 
 
+LOG_FORMAT = '[%(asctime)s] %(levelname)s: %(message)s'
+
+
 def setup_logging(verbosity: str):
     """Configure logging with the given verbosity level."""
-    logging.basicConfig(
-        format='[%(asctime)s] %(levelname)s: %(message)s',
-        level=VERBOSITY_MAP.get(verbosity, logging.INFO),
-    )
-    logger.setLevel(VERBOSITY_MAP.get(verbosity, logging.INFO))
+    level = VERBOSITY_MAP.get(verbosity, logging.INFO)
+    logging.basicConfig(format=LOG_FORMAT)
+    # basicConfig ignores level once a handler exists, and one is added before the config loads
+    logging.getLogger().setLevel(level)
+    logger.setLevel(level)
 
 
 def load_and_validate_config():
@@ -53,10 +56,9 @@ def load_and_validate_config():
     else:
         config_path = None
 
+    logging.basicConfig(format=LOG_FORMAT)
     status, msg, config = cnf.load_config(config_path)
     if status != 'success':
-        # Use basic logging since we don't have config yet
-        logging.basicConfig(format='[%(asctime)s] %(levelname)s: %(message)s')
         logger.critical(msg)
         sys.exit(1)
 

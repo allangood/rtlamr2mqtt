@@ -1,4 +1,8 @@
 import asyncio
+import logging
+import re
+import sys
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -75,3 +79,17 @@ class TestMainExitCode:
         with pytest.raises(SystemExit) as exc:
             await run_main(idle, crash)
         assert exc.value.code == 1
+
+
+def test_config_load_warnings_use_log_format(monkeypatch, capsys):
+    monkeypatch.setattr(logging.getLogger(), 'handlers', [])
+    monkeypatch.setattr(sys, 'argv', ['rtlamr2mqtt.py'])
+
+    def fake_load_config(path):
+        logging.getLogger('rtlamr2mqtt').warning('lookup failed')
+        return ('error', 'No MQTT broker information found.', None)
+
+    monkeypatch.setattr(rtlamr2mqtt.cnf, 'load_config', fake_load_config)
+    with pytest.raises(SystemExit):
+        rtlamr2mqtt.load_and_validate_config()
+    assert re.search(r'^\[.+\] WARNING: lookup failed$', capsys.readouterr().err, re.M)
