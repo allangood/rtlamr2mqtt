@@ -227,3 +227,13 @@ def test_supervisor_lookup_failure_is_logged(monkeypatch, caplog):
                     side_effect=requests.ConnectionError('connection refused')):
         assert get_mqtt_info_from_supervisor({}) == {}
     assert 'Supervisor MQTT lookup failed: ConnectionError: connection refused' in caplog.text
+
+
+def test_supervisor_lookup_http_error_is_logged(monkeypatch, caplog):
+    monkeypatch.setenv('SUPERVISOR_TOKEN', 'token')
+    resp = mock.Mock()
+    resp.raise_for_status.side_effect = requests.HTTPError(
+        '400 Client Error: Bad Request for url: http://supervisor/services/mqtt')
+    with mock.patch('helpers.config.requests.get', return_value=resp):
+        assert get_mqtt_info_from_supervisor({}) == {}
+    assert 'Supervisor MQTT lookup failed: HTTPError: 400 Client Error' in caplog.text
