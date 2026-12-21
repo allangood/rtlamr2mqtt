@@ -187,7 +187,8 @@ class MeterReader:
                             meter_id, reading['msg_type'], reading['consumption'],
                         )
                 else:
-                    # Enqueue the reading
+                    # Stamp it now: it can sit in the queue while the broker is down
+                    reading['lastseen'] = ro.now_isoformat()
                     try:
                         self.reading_queue.put_nowait(reading)
                     except asyncio.QueueFull:

@@ -7,15 +7,19 @@ import asyncio
 import ssl
 import logging
 from json import dumps
-from datetime import datetime
 from uuid import uuid4
 
 import aiomqtt
 
+import helpers.config as cnf
 import helpers.ha_messages as ha_msgs
 import helpers.read_output as ro
 
 logger = logging.getLogger('rtlamr2mqtt')
+
+# Seconds between Supervisor broker lookups while no broker is available;
+# the last value repeats until one is found.
+BROKER_LOOKUP_BACKOFF = [2, 5, 10, 20, 30]
 
 
 class MQTTPublisher:
@@ -30,6 +34,8 @@ class MQTTPublisher:
 
     def __init__(self, config: dict, reading_queue: asyncio.Queue, shutdown_event: asyncio.Event):
         mqtt_config = config['mqtt']
+        self.mqtt_config = mqtt_config
+        self.use_supervisor = mqtt_config.get('use_supervisor', False)
         self.host = mqtt_config['host']
         self.port = mqtt_config['port']
         self.username = mqtt_config['user']
@@ -41,18 +47,59 @@ class MQTTPublisher:
         self.meters = config['meters']
         self.reading_queue = reading_queue
         self.shutdown_event = shutdown_event
+        self.tls_context = self._build_tls_context(mqtt_config['tls_enabled'])
 
-        # Build TLS context if enabled
-        self.tls_context = None
-        if mqtt_config['tls_enabled']:
-            self.tls_context = ssl.create_default_context()
-            if mqtt_config['tls_ca']:
-                self.tls_context.load_verify_locations(mqtt_config['tls_ca'])
-            if mqtt_config['tls_cert'] and mqtt_config['tls_keyfile']:
-                self.tls_context.load_cert_chain(mqtt_config['tls_cert'], mqtt_config['tls_keyfile'])
-            if mqtt_config['tls_insecure']:
-                self.tls_context.check_hostname = False
-                self.tls_context.verify_mode = ssl.CERT_NONE
+    def _build_tls_context(self, tls_enabled):
+        if not tls_enabled:
+            return None
+        mqtt_config = self.mqtt_config
+        tls_context = ssl.create_default_context()
+        if mqtt_config['tls_ca']:
+            tls_context.load_verify_locations(mqtt_config['tls_ca'])
+        if mqtt_config['tls_cert'] and mqtt_config['tls_keyfile']:
+            tls_context.load_cert_chain(mqtt_config['tls_cert'], mqtt_config['tls_keyfile'])
+        if mqtt_config['tls_insecure']:
+            tls_context.check_hostname = False
+            tls_context.verify_mode = ssl.CERT_NONE
+        return tls_context
+
+    async def _lookup_supervisor_broker(self):
+        """
+        Ask the Supervisor for the MQTT broker. Returns True when one was found.
+        Looked up on every connection attempt, so a reinstalled or replaced
+        broker add-on is picked up on reconnect.
+        """
+        info = await asyncio.to_thread(cnf.get_mqtt_info_from_supervisor, {})
+        if info.get('host') is None:
+            return False
+        self.host = info['host']
+        self.port = int(info['port'] or 1883)
+        self.username = info['user']
+        self.password = info['password']
+        self.tls_context = self._build_tls_context(info['tls_enabled'])
+        return True
+
+    async def _wait_for_broker(self):
+        """
+        Wait until the Supervisor reports an MQTT broker. Meter readings keep
+        queueing meanwhile. Returns False if shutdown was requested first.
+        """
+        attempt = 0
+        while not self.shutdown_event.is_set():
+            if await self._lookup_supervisor_broker():
+                return True
+            delay = BROKER_LOOKUP_BACKOFF[min(attempt, len(BROKER_LOOKUP_BACKOFF) - 1)]
+            attempt += 1
+            logger.warning(
+                'No MQTT broker available from the Supervisor yet (attempt %d). '
+                'Readings are queued until it is. Retrying in %ds...',
+                attempt, delay,
+            )
+            try:
+                await asyncio.wait_for(self.shutdown_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+        return False
 
     async def run(self):
         """
@@ -60,6 +107,8 @@ class MQTTPublisher:
         Reconnects with backoff on disconnect.
         """
         while not self.shutdown_event.is_set():
+            if self.use_supervisor and not await self._wait_for_broker():
+                break
             try:
                 will = aiomqtt.Will(
                     topic=f'{self.base_topic}/status',
@@ -205,8 +254,9 @@ class MQTTPublisher:
         # Publish online status
         await self.publish_status(client, 'online')
 
-        # Publish state
-        timestamp = datetime.now().astimezone().replace(microsecond=0).isoformat()
+        # Publish state. lastseen is when the reading was received, which can
+        # be well before now if it waited in the queue for the broker.
+        timestamp = reading.get('lastseen') or ro.now_isoformat()
         payload = {'reading': formatted, 'lastseen': timestamp}
         await client.publish(
             topic=f'{self.base_topic}/{meter_id}/state',

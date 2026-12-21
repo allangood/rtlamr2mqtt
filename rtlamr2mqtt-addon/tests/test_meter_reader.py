@@ -55,6 +55,9 @@ class TestMeterReaderParsing:
         reading = await reader.reading_queue.get()
         assert reading['meter_id'] == '33333333'
         assert reading['consumption'] == 1978226
+        # Stamped when received, so a reading queued during a broker outage
+        # keeps its real time
+        assert reading['lastseen']
 
     async def test_non_matching_id_not_enqueued(self, reader, mock_rtlamr):
         """Lines for meters not in config should be ignored."""

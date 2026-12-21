@@ -46,7 +46,7 @@ docker exec rtlamr2mqtt-addon-mosquitto-1 mosquitto_sub -t 'rtlamr/#' -t 'homeas
 
 The single codebase detects its runtime at startup via the `SUPERVISOR_TOKEN` environment variable:
 
-- **HA add-on mode**: Config is read from `/data/options.json` (or `.yaml`). The MQTT broker is auto-discovered by calling `http://supervisor/services/mqtt` with the supervisor token. No MQTT credentials needed in config.
+- **HA add-on mode**: Config is read from `/data/options.json` (or `.yaml`). The MQTT broker is auto-discovered by calling `http://supervisor/services/mqtt` with the supervisor token. No MQTT credentials needed in config. The lookup happens in `MQTTPublisher` before every connection attempt (with backoff), not at startup, so the add-on keeps reading meters while the broker is down and queued readings are published once it is back.
 - **Standalone Docker mode**: Full config is read from `/etc/rtlamr2mqtt.yaml` (or a path passed as `sys.argv[1]`). All MQTT settings must be present in the config file.
 
 Detection happens in [helpers/config.py](rtlamr2mqtt-addon/app/helpers/config.py) — `os.getenv("SUPERVISOR_TOKEN")` determines which path runs.
