@@ -160,3 +160,116 @@ class TestMQTTPublisherStatus:
         assert topic == 'rtlamr/status'
         payload = call_args.kwargs.get('payload') or call_args[0][1]
         assert payload == 'online'
+
+
+@pytest.fixture
+def supervisor_config(sample_config):
+    mqtt = sample_config['mqtt']
+    mqtt.update(use_supervisor=True, host=None, port=None, user=None, password=None,
+                tls_enabled=False)
+    return sample_config
+
+
+SUPERVISOR_BROKER = {
+    'host': 'core-mosquitto', 'port': 1883, 'user': 'addons', 'password': 'secret',
+    'tls_enabled': False,
+}
+
+
+class TestMQTTPublisherSupervisorBroker:
+    async def test_waits_for_broker_then_connects(self, supervisor_config, monkeypatch):
+        """The Supervisor has no broker for the first two lookups (Mosquitto
+        down or not registered yet); the publisher keeps waiting instead of
+        failing, then connects with what the third lookup returns."""
+        monkeypatch.setattr('mqtt_publisher.BROKER_LOOKUP_BACKOFF', [0.01])
+        lookups = [{}, {}, dict(SUPERVISOR_BROKER)]
+        shutdown = asyncio.Event()
+        pub = MQTTPublisher(config=supervisor_config, reading_queue=asyncio.Queue(),
+                            shutdown_event=shutdown)
+
+        async def fake_run_connected(client):
+            shutdown.set()
+        pub._run_connected = fake_run_connected
+
+        with patch('mqtt_publisher.cnf.get_mqtt_info_from_supervisor',
+                   side_effect=lambda cfg: lookups.pop(0)) as lookup, \
+                patch('mqtt_publisher.aiomqtt.Client', return_value=_FakeClient()) as client, \
+                patch('mqtt_publisher.aiomqtt.Will'):
+            await asyncio.wait_for(pub.run(), timeout=5.0)
+
+        assert lookup.call_count == 3
+        kwargs = client.call_args.kwargs
+        assert kwargs['hostname'] == 'core-mosquitto'
+        assert kwargs['port'] == 1883
+        assert kwargs['username'] == 'addons'
+        assert kwargs['password'] == 'secret'
+
+    async def test_looks_up_broker_again_on_reconnect(self, supervisor_config, monkeypatch):
+        import aiomqtt
+        monkeypatch.setattr('mqtt_publisher.BROKER_LOOKUP_BACKOFF', [0.01])
+        monkeypatch.setattr('mqtt_publisher.asyncio.sleep', AsyncMock())
+        shutdown = asyncio.Event()
+        pub = MQTTPublisher(config=supervisor_config, reading_queue=asyncio.Queue(),
+                            shutdown_event=shutdown)
+        calls = 0
+
+        async def fake_run_connected(client):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise aiomqtt.MqttError('Connection lost')
+            shutdown.set()
+        pub._run_connected = fake_run_connected
+
+        with patch('mqtt_publisher.cnf.get_mqtt_info_from_supervisor',
+                   side_effect=lambda cfg: dict(SUPERVISOR_BROKER)) as lookup, \
+                patch('mqtt_publisher.aiomqtt.Client', side_effect=lambda **kw: _FakeClient()), \
+                patch('mqtt_publisher.aiomqtt.Will'):
+            await asyncio.wait_for(pub.run(), timeout=5.0)
+
+        assert lookup.call_count == 2
+
+    async def test_shutdown_while_waiting_for_broker(self, supervisor_config, monkeypatch):
+        monkeypatch.setattr('mqtt_publisher.BROKER_LOOKUP_BACKOFF', [30])
+        shutdown = asyncio.Event()
+        pub = MQTTPublisher(config=supervisor_config, reading_queue=asyncio.Queue(),
+                            shutdown_event=shutdown)
+
+        with patch('mqtt_publisher.cnf.get_mqtt_info_from_supervisor', return_value={}), \
+                patch('mqtt_publisher.aiomqtt.Client') as client:
+            task = asyncio.create_task(pub.run())
+            await asyncio.sleep(0.1)
+            shutdown.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        client.assert_not_called()
+
+    async def test_supervisor_tls_builds_context(self, supervisor_config):
+        pub = MQTTPublisher(config=supervisor_config, reading_queue=asyncio.Queue(),
+                            shutdown_event=asyncio.Event())
+        assert pub.tls_context is None
+        with patch('mqtt_publisher.cnf.get_mqtt_info_from_supervisor',
+                   return_value=dict(SUPERVISOR_BROKER, tls_enabled=True, port=8883)):
+            assert await pub._lookup_supervisor_broker() is True
+        assert pub.tls_context is not None
+        assert pub.port == 8883
+
+
+class TestMQTTPublisherLastSeen:
+    async def test_queued_reading_keeps_its_lastseen(self, publisher):
+        import json
+        mock_client = AsyncMock()
+        reading = {
+            'meter_id': '33333333',
+            'consumption': 1978226,
+            'message': {'Type': 7},
+            'lastseen': '2026-12-21T03:00:00-05:00',
+        }
+        await publisher.publish_reading(mock_client, reading)
+        for call in mock_client.publish.call_args_list:
+            if call.kwargs['topic'].endswith('/state'):
+                payload = json.loads(call.kwargs['payload'])
+                assert payload['lastseen'] == '2026-12-21T03:00:00-05:00'
+                break
+        else:
+            pytest.fail('no state message published')

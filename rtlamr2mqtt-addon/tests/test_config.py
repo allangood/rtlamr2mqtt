@@ -237,3 +237,32 @@ def test_supervisor_lookup_http_error_is_logged(monkeypatch, caplog):
     with mock.patch('helpers.config.requests.get', return_value=resp):
         assert get_mqtt_info_from_supervisor({}) == {}
     assert 'Supervisor MQTT lookup failed: HTTPError: 400 Client Error' in caplog.text
+
+
+class TestSupervisorBroker:
+    def test_addon_mode_starts_without_broker(self, monkeypatch):
+        """In add-on mode the broker is looked up later by the publisher, so
+        loading the config must not depend on the Supervisor answering."""
+        monkeypatch.setenv('SUPERVISOR_TOKEN', 'token')
+        content = "meters:\n  - id: 1\n    protocol: scm\n    name: m\n    device_class: water\n"
+        path = write_temp_yaml(content)
+        try:
+            with mock.patch('helpers.config.requests.get') as get:
+                status, msg, config = load_config(path)
+            get.assert_not_called()
+        finally:
+            os.unlink(path)
+        assert status == 'success'
+        assert config['mqtt']['use_supervisor'] is True
+        assert config['mqtt']['host'] is None
+
+    def test_configured_host_skips_supervisor(self, monkeypatch):
+        monkeypatch.setenv('SUPERVISOR_TOKEN', 'token')
+        path = write_temp_yaml(MINIMAL_YAML)
+        try:
+            status, msg, config = load_config(path)
+        finally:
+            os.unlink(path)
+        assert status == 'success'
+        assert config['mqtt']['use_supervisor'] is False
+        assert config['mqtt']['host'] == '127.0.0.1'

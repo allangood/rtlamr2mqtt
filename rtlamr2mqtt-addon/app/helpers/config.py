@@ -118,14 +118,21 @@ def load_config(config_path=None):
     # MQTT section
     mqtt['host'] = mqtt.get('host', None)
     if mqtt['host'] is None:
-        mqtt = get_mqtt_info_from_supervisor(mqtt)
+        if os.getenv('SUPERVISOR_TOKEN') is None:
+            return ('error', 'No MQTT broker information found.', None)
+        # HA add-on mode: the publisher asks the Supervisor for the broker on
+        # every connection attempt, so the add-on runs while the broker is down.
+        mqtt['use_supervisor'] = True
+        mqtt['port'] = None
+        mqtt['user'] = None
+        mqtt['password'] = None
+        mqtt['tls_enabled'] = False
     else:
+        mqtt['use_supervisor'] = False
         mqtt['port'] = int(mqtt.get('port', 1883))
         mqtt['user'] = mqtt.get('user', None)
         mqtt['password'] = mqtt.get('password', None)
         mqtt['tls_enabled'] = bool(mqtt.get('tls_enabled', False))
-    if mqtt.get('host') is None:
-        return ('error', 'No MQTT broker information found.', None)
     mqtt['tls_insecure'] = bool(mqtt.get('tls_insecure', False))
     mqtt['tls_ca'] = mqtt.get('tls_ca', None)
     mqtt['tls_cert'] = mqtt.get('tls_cert', None)

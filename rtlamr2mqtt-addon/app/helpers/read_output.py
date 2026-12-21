@@ -2,12 +2,20 @@
 Helper functions for loading rtlamr output
 """
 
+from datetime import datetime
 from json import loads
 
 
 # Ordered by priority: most specific first
 METER_ID_KEYS = ['EndpointID', 'ERTSerialNumber', 'ID']
 CONSUMPTION_KEYS = ['Consumption', 'LastConsumptionCount', 'LastConsumption']
+
+
+def now_isoformat():
+    """
+    Current local time as an ISO 8601 string with seconds precision.
+    """
+    return datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
 def first_matching_key(dictionary, keys):
