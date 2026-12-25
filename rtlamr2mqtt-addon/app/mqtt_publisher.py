@@ -46,6 +46,8 @@ class MQTTPublisher:
         self.discovery_interval = mqtt_config['discovery_interval']
         self.meters = config['meters']
         self.reading_queue = reading_queue
+        # Taken from the queue but not published yet
+        self._unsent_reading: dict | None = None
         self.shutdown_event = shutdown_event
         self.tls_context = self._build_tls_context(mqtt_config['tls_enabled'])
 
@@ -209,12 +211,17 @@ class MQTTPublisher:
 
     async def _consume_readings(self, client: aiomqtt.Client):
         """
-        Consume readings from the queue and publish them.
+        Consume readings from the queue and publish them. A reading that could
+        not be published is kept and sent first after the reconnect.
         """
         while not self.shutdown_event.is_set():
             try:
-                reading = await asyncio.wait_for(self.reading_queue.get(), timeout=1.0)
-                await self.publish_reading(client, reading)
+                if self._unsent_reading is None:
+                    self._unsent_reading = await asyncio.wait_for(
+                        self.reading_queue.get(), timeout=1.0,
+                    )
+                await self.publish_reading(client, self._unsent_reading)
+                self._unsent_reading = None
                 self.reading_queue.task_done()
             except asyncio.TimeoutError:
                 continue

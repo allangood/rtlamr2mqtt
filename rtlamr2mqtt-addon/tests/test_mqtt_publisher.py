@@ -273,3 +273,45 @@ class TestMQTTPublisherLastSeen:
                 break
         else:
             pytest.fail('no state message published')
+
+
+class TestMQTTPublisherUnsentReading:
+    async def test_reading_is_sent_after_reconnect(self, sample_config, monkeypatch):
+        """The connection breaks while a reading is being published. The reading
+        must be published once the broker is back, before the newer one."""
+        import json
+        import aiomqtt
+        monkeypatch.setattr('mqtt_publisher.asyncio.sleep', AsyncMock())
+        queue = asyncio.Queue()
+        shutdown = asyncio.Event()
+        pub = MQTTPublisher(config=sample_config, reading_queue=queue, shutdown_event=shutdown)
+        for consumption in (1978226, 1978230):
+            queue.put_nowait({
+                'meter_id': '33333333',
+                'consumption': consumption,
+                'message': {'Type': 7},
+            })
+        published = []
+        connections = 0
+
+        async def fake_run_connected(client):
+            nonlocal connections
+            connections += 1
+
+            async def publish(topic, payload, **_):
+                if not topic.endswith('/state'):
+                    return
+                if connections == 1:
+                    raise aiomqtt.MqttError('Operation timed out')
+                published.append(json.loads(payload)['reading'])
+                if queue.empty():
+                    shutdown.set()
+            client.publish = publish
+            await pub._consume_readings(client)
+        pub._run_connected = fake_run_connected
+
+        with patch('mqtt_publisher.aiomqtt.Client', side_effect=lambda **kw: _FakeClient()), \
+                patch('mqtt_publisher.aiomqtt.Will'):
+            await asyncio.wait_for(pub.run(), timeout=5.0)
+
+        assert published == ['001978.226', '001978.230']
