@@ -1,5 +1,19 @@
 # CHANGELOG
 
+### 2026.12.29
+
+**Fixes**
+
+- The add-on no longer exits when the MQTT broker isn't available at startup. In add-on mode it now starts right away, keeps reading meters, and asks the Supervisor for the broker before each connection attempt (retrying after 2, 5, 10, 20, then every 30s), so it no longer crashes when started while Mosquitto is stopped, restarting or not yet registered, e.g. during HA boot. Before, the Supervisor watchdog gave up after a few quick restarts and left the add-on stopped. Readings taken meanwhile are queued (up to 100) and published once the broker is back (#482, #485)
+- `lastseen` is now the time a reading was received, not the time it was published, so readings sent after an MQTT outage keep their real time (#485)
+- A reading that was being published when the MQTT connection dropped is no longer lost; it is sent first after the reconnect (#486)
+- When the Supervisor reports a TLS broker, TLS is now actually used for the connection (#485)
+- When the Supervisor MQTT lookup fails, the log now says why (e.g. `HTTPError: 400 ...`), and log lines written while loading the config get the usual `[time] LEVEL:` prefix (#483, #484)
+
+**Dependencies**
+
+- pyyaml 6.0.2 → 6.0.5 (#479), pytest-asyncio >= 1.5.0 (#476)
+
 ### 2026.11.8
 
 **Fixes**
