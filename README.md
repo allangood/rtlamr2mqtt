@@ -358,6 +358,10 @@ Then create two automations — the first catches leaks by time-of-day, the seco
 - Replace `notify.notify` with your specific mobile app service (e.g. `notify.mobile_app_my_phone`) to target a single device.
 - The same pattern works for gas meters — swap `sensor.my_water_meter_reading` for your gas meter entity.
 
+## Related Projects
+
+- [esp32-sdr-meter](https://github.com/kedube/esp32-sdr-meter) — a standalone alternative that needs no computer. Firmware for an ESP32-S31 board with an Airspy Mini reads SCM, SCM+, IDM and R900 meters (plus wireless M-Bus and Badger ORION in beta) and sends them to Home Assistant over MQTT, with setup and updates from the browser. It uses an Airspy Mini instead of an RTL-SDR dongle.
+
 ## Development
 
 ### Running Tests
