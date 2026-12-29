@@ -1,6 +1,6 @@
 ---
 name: rtlamr2mqtt
-version: 2026.11.8
+version: 2026.12.29
 slug: rtlamr2mqtt
 panel_icon: mdi:gauge
 description: RTLAMR to MQTT Bridge
